@@ -54,15 +54,15 @@ assert raw(pkt) == b'\x01\x00^\x00\x00\x05\xca\x11\t\xb3\x00\x1c\x86\xdd`\x00\x0
 # neither its length nor its checksum, as OSPF_Hdr already does for OSPFv2.
 
 lls = OSPF_LLS_Hdr(llstlv=[LLS_Generic_TLV(type=14, len=4, val=b"\x00" * 4)])
-pkt = IPv6(src="fe80::1", dst="ff02::5")/OSPFv3_Hdr()/OSPFv3_Hello(options=0x80)/lls
+pkt = IPv6(src="fe80::1", dst="ff02::5")/OSPFv3_Hdr()/OSPFv3_Hello(options="L")/lls
 p = IPv6(raw(pkt))
 assert len(p[OSPFv3_Hdr]) == 48
 assert p[OSPFv3_Hdr].len == 36
-assert p[OSPFv3_Hdr].chksum == 0xfb1f
+assert p[OSPFv3_Hdr].chksum == 0xf99f
 assert in6_chksum(89, p, raw(p[OSPFv3_Hdr])[:36]) == 0
 
 # Without a block nothing changes
-pkt = IPv6(src="fe80::1", dst="ff02::5")/OSPFv3_Hdr()/OSPFv3_Hello(options=0x80)
+pkt = IPv6(src="fe80::1", dst="ff02::5")/OSPFv3_Hdr()/OSPFv3_Hello(options="L")
 p = IPv6(raw(pkt))
 assert p[OSPFv3_Hdr].len == 36
 assert in6_chksum(89, p, raw(p[OSPFv3_Hdr])) == 0
@@ -72,6 +72,44 @@ pkt = IPv6(src="fe80::1", dst="ff02::5")/OSPFv3_Hdr(len=1234, chksum=0xbeef)/OSP
 p = IPv6(raw(pkt))
 assert p[OSPFv3_Hdr].len == 1234
 assert p[OSPFv3_Hdr].chksum == 0xbeef
+
+= OSPFv3 - Hello and DBDesc LLS dissection
+
+# RFC 5613 s2.1: the L bit is 0x000200 in the OSPFv3 options
+assert OSPFv3_Hello(options="L").options == 0x200
+assert OSPFv3_Hello(options="AF+AT").options == 0x500
+
+lls = OSPF_LLS_Hdr(llstlv=[LLS_Extended_Options(options=b"\x00\x00\x00\x01")])
+pkt = IPv6(src="fe80::1", dst="ff02::5")/OSPFv3_Hdr()/\
+      OSPFv3_Hello(options="V6+E+R+L", neighbors=["1.2.3.4", "5.6.7.8"])/lls
+p = IPv6(raw(pkt))
+assert p[OSPFv3_Hdr].len == 44
+assert p[OSPFv3_Hello].neighbors == ["1.2.3.4", "5.6.7.8"]
+assert p[OSPF_LLS_Hdr].len == 3
+assert isinstance(p[OSPF_LLS_Hdr].llstlv[0], LLS_Extended_Options)
+assert p[OSPF_LLS_Hdr].llstlv[0].options == b"\x00\x00\x00\x01"
+assert raw(p) == raw(pkt)
+
+# Without the L bit, trailing octets are not read as an LLS block
+pkt[OSPFv3_Hello].options = "V6+E+R"
+p = IPv6(raw(pkt))
+assert OSPF_LLS_Hdr not in p
+assert Raw in p
+
+# The same for a Database Description (RFC 5613 s2)
+pkt = IPv6(src="fe80::1", dst="ff02::5")/OSPFv3_Hdr(type=2)/\
+      OSPFv3_DBDesc(options="V6+E+R+L", dbdescr="MS+M+I",
+                    lsaheaders=[OSPFv3_LSA_Hdr(), OSPFv3_LSA_Hdr(id="2.2.2.2")])/lls
+p = IPv6(raw(pkt))
+assert p[OSPFv3_Hdr].len == 68
+assert [h.id for h in p[OSPFv3_DBDesc].lsaheaders] == ["0.0.0.0", "2.2.2.2"]
+assert isinstance(p[OSPF_LLS_Hdr].llstlv[0], LLS_Extended_Options)
+assert raw(p) == raw(pkt)
+
+pkt[OSPFv3_DBDesc].options = "V6+E+R"
+p = IPv6(raw(pkt))
+assert OSPF_LLS_Hdr not in p
+assert Raw in p
 
 = OSPFv2 Opaque lsa
 

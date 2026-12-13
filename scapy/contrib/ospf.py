@@ -505,7 +505,7 @@ class OSPFv3OptionsField(FlagsField):
     def __init__(self, name="options", default=0, size=24,
                  names=None):
         if names is None:
-            names = ["V6", "E", "MC", "N", "R", "DC", "AF", "L", "I", "F"]
+            names = ["V6", "E", "MC", "N", "R", "DC", "", "", "AF", "L", "AT"]
         FlagsField.__init__(self, name, default, size, names)
 
 
@@ -520,6 +520,13 @@ class OSPFv3_Hello(Packet):
                    IPField("backup", "0.0.0.0"),
                    FieldListField("neighbors", [], IPField("", "0.0.0.0"),
                                   length_from=lambda pkt: pkt.underlayer and pkt.underlayer.len - 36)]  # noqa: E501
+
+    def guess_payload_class(self, payload):
+        # check presence of LLS data block flag
+        if self.options & 0x200 == 0x200:
+            return OSPF_LLS_Hdr
+        else:
+            return Packet.guess_payload_class(self, payload)
 
 
 _OSPFv3_LStypes = {0x2001: "router",
@@ -740,6 +747,13 @@ class OSPFv3_DBDesc(Packet):
                    PacketListField("lsaheaders", None, OSPFv3_LSA_Hdr,
                                    count_from=lambda pkt:None,
                                    length_from=lambda pkt:pkt.underlayer and pkt.underlayer.len - 28)]  # noqa: E501
+
+    def guess_payload_class(self, payload):
+        # check presence of LLS data block flag
+        if self.options & 0x200 == 0x200:
+            return OSPF_LLS_Hdr
+        else:
+            return Packet.guess_payload_class(self, payload)
 
 
 class OSPFv3_LSReq_Item(Packet):
