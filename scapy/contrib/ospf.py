@@ -488,10 +488,13 @@ class OSPFv3_Hdr(Packet):
 
         if tmp_len is None:
             tmp_len = len(p)
+            # RFC 5613 s2.2: the LLS data block is not part of the OSPF packet
+            if OSPF_LLS_Hdr in self:
+                tmp_len -= len(self[OSPF_LLS_Hdr])
             p = p[:2] + struct.pack("!H", tmp_len) + p[4:]
 
         if self.chksum is None:
-            chksum = in6_chksum(89, self.underlayer, p)
+            chksum = in6_chksum(89, self.underlayer, p[:tmp_len])
             p = p[:12] + struct.pack("!H", chksum) + p[14:]
 
         return p
