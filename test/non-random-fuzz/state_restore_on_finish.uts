@@ -154,6 +154,12 @@ continue_to_fuzz = True
 while continue_to_fuzz:
     states, continue_to_fuzz = pkt.forward(states)
 
+# The ports walk UDP_SERVICES, which is read from the host's /etc/services, so
+# their count is taken from the field's own walk rather than pinned.
+port_walk = UDP().get_field("sport").randval()
+assert isinstance(port_walk, RandEnumWalk)
+ports = len(port_walk.values)
+
 counted = {s['fields'][0]['name']: s['combinations'] for s in states}
 assert counted == {
     'IP:len': 128,
@@ -163,8 +169,8 @@ assert counted == {
     'IP:id': 73,
     'IP:flags': 8,
     'IP:ttl': 33,
-    'UDP:sport': 5505,
-    'UDP:dport': 5505,
+    'UDP:sport': ports,
+    'UDP:dport': ports,
     'Raw:load': 48,
 }, counted
 
