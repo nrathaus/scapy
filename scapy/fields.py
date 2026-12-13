@@ -3160,7 +3160,7 @@ class _EnumField(Field[Union[List[I], I], I]):
             cast(ObservableDict, enum).observe(self)
 
         if isinstance(enum, tuple):
-            self.i2s_cb = enum[0]  # type: Optional[Callable[[I], str]]
+            self.i2s_cb = enum[0]  # type: Optional[Callable[[I], Optional[str]]]
             self.s2i_cb = enum[1]  # type: Optional[Callable[[str], I]]
             self.i2s = None  # type: Optional[Dict[I, str]]
             self.s2i = None  # type: Optional[Dict[str, I]]
@@ -3175,6 +3175,14 @@ class _EnumField(Field[Union[List[I], I], I]):
                 value = enum[n].value
                 i2s[value] = n
                 s2i[n] = value
+        elif isinstance(enum, DADict):
+            self.i2s = None
+            self.s2i = None
+            # Kept for randval(): fuzzing walks the declared keys, and reading
+            # them only there leaves the DADict unloaded until then.
+            self.enum_dadict = enum
+            self.i2s_cb = lambda x: enum.d.get(x)
+            self.s2i_cb = lambda x: {v: k for k, v in enum.d.items()}[x]
         else:
             i2s = self.i2s = {}
             s2i = self.s2i = {}
@@ -3183,8 +3191,6 @@ class _EnumField(Field[Union[List[I], I], I]):
             keys = []  # type: List[I]
             if isinstance(enum, list):
                 keys = list(range(len(enum)))  # type: ignore
-            elif isinstance(enum, DADict):
-                keys = enum.keys()
             else:
                 keys = list(enum)  # type: ignore
                 if any(isinstance(x, str) for x in keys):
@@ -3218,9 +3224,10 @@ class _EnumField(Field[Union[List[I], I], I]):
             return base
 
         if keys is None:
-            i2s = getattr(self, "i2s", None)
             # getattr: _MultiEnumField never sets i2s at all - it overrides
-            # this and passes its own keys in.
+            # this and passes its own keys in. A DADict enum leaves i2s None
+            # and is read through enum_dadict instead.
+            i2s = getattr(self, "i2s", None) or getattr(self, "enum_dadict", None)
             keys = list(i2s) if i2s else []
 
         low, high = base.min, base.max
@@ -3346,7 +3353,7 @@ class _EnumField(Field[Union[List[I], I], I]):
 
 
 class EnumField(_EnumField[I]):
-    __slots__ = ["i2s", "s2i", "s2i_cb", "i2s_cb"]
+    __slots__ = ["i2s", "s2i", "s2i_cb", "i2s_cb", "enum_dadict"]
 
 
 class CharEnumField(EnumField[str]):
