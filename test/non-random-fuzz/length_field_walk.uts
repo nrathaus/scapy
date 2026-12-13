@@ -592,18 +592,78 @@ assert clone.default_fields["len"] is None
 assert base.fields["len"] in base.length_walks["len"].values
 
 
-= A length inside a PacketListField sub-packet keeps today's behaviour
++ A length inside a sub-packet held in a list
+
+= A length inside a PacketListField sub-packet is parked on that sub-packet
 ~ fuzzing packet dns
 
-# forward() drives a sub-packet field only through the volatile rendering at
-# build time - it explicitly does not write into 'fields' for a list of
-# Packets - and a length walk is driven the other way round, so there would be
-# nothing to drive it and its armed value would never come back off.
+# A None default is what tells the class to compute a length, so a sub-packet
+# held in a list used to be driven by nothing at all in that position, while
+# a concrete default there was fuzzed. It is parked on the sub-packet now,
+# exactly as on a layer.
 
 query = DNS(qd=DNSQR(qname="example.com"),
             an=DNSRR(rrname="example.com", type="TXT", rdata=b"hello"))
 fuzzed = fuzz(query)
-answer = fuzzed.an[0] if isinstance(fuzzed.an, list) else fuzzed.an
+answer = fuzzed.an[0]
 
-assert not hasattr(answer, "length_walks") or "rdlen" not in answer.length_walks
+assert list(answer.length_walks) == ["rdlen"]
+assert answer.fields["rdlen"] in answer.length_walks["rdlen"].values
+assert answer.default_fields["rdlen"] is None
+assert "DNS:an:0:rdlen" in fuzzed.return_relevant_fields(fuzzed)
+
+
+= Every rung reaches the wire through the sub-packet, which goes back to honest
+~ fuzzing packet dns
+
+query = DNS(qd=DNSQR(qname="example.com"),
+            an=DNSRR(rrname="example.com", type="TXT", rdata=b"hello"))
+fuzzed = fuzz(query)
+answer = fuzzed.an[0]
+
+# prepare_combinations() reaches a sub-packet held in a field, not only the
+# payload chain.
+states = fuzzed.prepare_combinations(1)
+assert "rdlen" not in answer.fields
+# Read off the wire: DNSRR dissects rdlen back as None.
+assert bytes(fuzzed).endswith(b"\x00\x06\x05hello")
+
+walked = []
+continue_to_fuzz = True
+while continue_to_fuzz:
+    states, continue_to_fuzz = fuzzed.forward(states)
+    if not continue_to_fuzz:
+        break
+    state = fuzzed.return_active_state(states)
+    if state['fields'][0]['name'] == "DNS:an:0:rdlen":
+        walked.append(struct.unpack("!H", bytes(fuzzed)[-8:-6])[0])
+
+assert walked == answer.length_walks["rdlen"].values, walked[:9]
+assert len(walked) == 128, len(walked)
+assert "rdlen" not in answer.fields
+
+
+= A state abandoned mid-walk puts the sub-packet's length back
+~ fuzzing packet dns
+
+# snapshot_state_ambient() records the sub-packet's 'fields', not the list
+# that holds it - restoring that list would put back the very object the walk
+# wrote into.
+
+query = DNS(qd=DNSQR(qname="example.com"),
+            an=DNSRR(rrname="example.com", type="TXT", rdata=b"hello"))
+fuzzed = fuzz(query)
+answer = fuzzed.an[0]
+states = fuzzed.prepare_combinations(1)
+
+index = [s['fields'][0]['name'] for s in states].index("DNS:an:0:rdlen")
+for state in states[:index]:
+    state['done'] = True
+
+states, _ = fuzzed.forward(states)
+states, _ = fuzzed.forward(states)
+assert answer.fields["rdlen"] == 7
+
+states[index]['done'] = True
+states, _ = fuzzed.forward(states)
 assert "rdlen" not in answer.fields

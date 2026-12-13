@@ -235,6 +235,8 @@ assert isinstance(prop, ISAKMP_payload_Proposal), prop
 names = packet.return_relevant_fields(packet)
 assert sorted(n for n in names if ":prop" in n) == [
     "ISAKMP SA:prop:SPI",
+    "ISAKMP SA:prop:SPIsize",
+    "ISAKMP SA:prop:length",
     "ISAKMP SA:prop:proposal",
     "ISAKMP SA:prop:proto",
     "ISAKMP SA:prop:res",
@@ -268,24 +270,39 @@ assert len(seen) > 1, seen
 assert isinstance(packet.payload.default_fields["prop"], ISAKMP_payload_Proposal)
 
 
-= A sub-packet's own length field is left computed
+= A sub-packet's own length field is walked, and comes back computed
 ~ fuzzing packet isakmp
 
-# A length walk is parked on the layer rather than kept in default_fields,
-# and nothing reaches one inside a sub-packet: return_relevant_fields() reads
-# default_fields, and _disarm_length_walks() follows the payload chain. An
-# armed one would therefore be a wrong length under every case of every other
-# field, so fuzz() is called with _lengths=False for a sub-packet.
+# A length walk is parked on the sub-packet as it is on a layer, and forward()
+# drives it by writing into that sub-packet's own 'fields' - see
+# Packet.locate_sub_packet_length_walk().
 
 packet = fuzz(ISAKMP_payload_SA())
 prop = packet.default_fields["prop"]
 
-assert not getattr(prop, "length_walks", {})
-assert "length" not in prop.fields
-
+assert sorted(prop.length_walks) == ["SPIsize", "length"]
+assert "ISAKMP SA:prop:length" in packet.return_relevant_fields(packet)
 # The length the enclosing layer declares for it is an ordinary field of that
 # layer, and still walks.
 assert "ISAKMP SA:length" in packet.return_relevant_fields(packet)
+
+# Disarmed by prepare_combinations(), although it sits in default_fields.
+states = packet.prepare_combinations(1)
+assert "length" not in prop.fields
+
+walked = []
+continue_to_fuzz = True
+while continue_to_fuzz:
+    states, continue_to_fuzz = packet.forward(states)
+    if not continue_to_fuzz:
+        break
+    state = packet.return_active_state(states)
+    if state['fields'][0]['name'] == "ISAKMP SA:prop:length":
+        walked.append(prop.fields["length"])
+
+assert len(walked) == 128, len(walked)
+assert walked == prop.length_walks["length"].values, walked[:9]
+assert "length" not in prop.fields
 
 
 = A caller's own sub-packet is fuzzed where it stands
@@ -298,6 +315,8 @@ packet = fuzz(ISAKMP_payload_SA(
 assert packet.prop.proposal == 7
 assert sorted(n for n in packet.return_relevant_fields(packet) if ":prop" in n) == [
     "ISAKMP SA:prop:SPI",
+    "ISAKMP SA:prop:SPIsize",
+    "ISAKMP SA:prop:length",
     "ISAKMP SA:prop:proposal",
     "ISAKMP SA:prop:proto",
     "ISAKMP SA:prop:res",

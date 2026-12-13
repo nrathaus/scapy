@@ -1024,11 +1024,26 @@ class Packet(
         control that one field at a time is driven away from, and a length
         left armed would put a wrong length under every case of every other
         field - which is the measurement this change must not move.
+
+        Sub-packets held in a field are armed by fuzz() as well, so they are
+        followed too, at any depth: a walk nested deeper than
+        return_relevant_fields() registers is driven by nothing, but its
+        draw must still come off.
         """
         pkt = self  # type: Packet
         while True:
             for name in getattr(pkt, 'length_walks', {}):
                 pkt.fields.pop(name, None)
+
+            # A caller's sub-packet sits in 'fields', one randval() built
+            # sits in default_fields.
+            for value in itertools.chain(pkt.fields.values(),
+                                         pkt.default_fields.values()):
+                held = value if isinstance(value, list) else [value]
+                for sub_packet in held:
+                    if isinstance(sub_packet, Packet):
+                        sub_packet._disarm_length_walks()
+
             if type(pkt.payload).__name__ == 'NoPayload':
                 break
             pkt = pkt.payload
@@ -1107,7 +1122,15 @@ class Packet(
                     if not isinstance(field_value, Packet):
                         continue
 
+                    item_walks = getattr(field_value, 'length_walks', {})
                     for field_in_list_name in field_value.default_fields.keys():
+                        if field_in_list_name in item_walks:
+                            # Parked on the sub-packet, as on a layer - see
+                            # locate_sub_packet_length_walk().
+                            relevant_fields.append(
+                                f"{pkt.name}:{field_name}:{idx}:{field_in_list_name}")
+                            continue
+
                         field_in_list = field_value.default_fields[field_in_list_name]
 
                         # Only genuinely fuzzed (VolatileValue) sub-fields are
@@ -1131,7 +1154,14 @@ class Packet(
                 # the way the list branch above walks a sub-Packet held in
                 # a list. The name is that one with the index left out,
                 # which is how locate_field() tells the two apart.
+                sub_walks = getattr(field, 'length_walks', {})
                 for field_in_packet_name in field.default_fields.keys():
+                    if field_in_packet_name in sub_walks:
+                        # Parked on the sub-packet, as in the list branch.
+                        relevant_fields.append(
+                            f"{pkt.name}:{field_name}:{field_in_packet_name}")
+                        continue
+
                     field_in_packet = field.default_fields[field_in_packet_name]
 
                     # As in the list branch: only genuinely fuzzed
@@ -1235,12 +1265,23 @@ class Packet(
 
                     item_in_list = pkt.default_fields[packet_field][field_idx]
 
+                    walk = getattr(item_in_list, 'length_walks', {}).get(field_in_list)
+                    if walk is not None:
+                        # Parked on the sub-packet rather than put in its
+                        # default_fields - see Packet._arm_length_walk().
+                        return (pkt, walk)
+
                     if item_in_list.default_fields[field_in_list] is None:
                         raise ValueError(f"Shouldn't be None, did we not find the obj? {field_idx=}:{field_in_list=}")
                     return (pkt, item_in_list.default_fields[field_in_list])
 
                 if field_type == "sub_packet":
                     sub_packet = pkt.default_fields[packet_field]
+
+                    walk = getattr(sub_packet, 'length_walks', {}).get(field_in_list)
+                    if walk is not None:
+                        # As in the list branch above.
+                        return (pkt, walk)
 
                     if sub_packet.default_fields[field_in_list] is None:
                         raise ValueError(
@@ -1281,6 +1322,35 @@ class Packet(
             raise ValueError("Shouldn't have reached this point")
 
         return pkt.locate_field(pkt.payload, name)
+
+    def locate_sub_packet_length_walk(self, name):
+        # type: (str) -> Optional[Tuple[Packet, str]]
+        """
+        The sub-packet and field a length walk named by ``name`` is parked
+        on, or None when ``name`` is not a length walk held in a field.
+
+        locate_field() answers with the layer holding the field, which is
+        where forward() writes a driven value. A sub-packet's other fuzzed
+        fields need nothing written there, since the sub-packet renders their
+        volatiles itself at build time. A length walk is never in
+        default_fields (see _arm_length_walk()), so it has to be written into
+        the sub-packet's own 'fields', and deleted from there again once it
+        is done.
+        """
+        # "layer:field:idx:subfield" for a list item, "layer:field:subfield"
+        # for a sub-packet - anything shorter is not held in a field.
+        parts = name.split(":")
+        if len(parts) < 3:
+            return None
+
+        (holder, _) = self.locate_field(self, name)
+        sub_packet = holder.default_fields[parts[1]]
+        if len(parts) == 4:
+            sub_packet = sub_packet[int(parts[2])]
+
+        if parts[-1] in getattr(sub_packet, 'length_walks', {}):
+            return (sub_packet, parts[-1])
+        return None
 
 
     def prepare_combinations(
@@ -2041,6 +2111,14 @@ class Packet(
         for field_item in state['fields']:
             (packet_holder, field_obj) = self.locate_field(self, field_item['name'])
             key = field_item['name'].split(":")[1]
+
+            # A sub-packet's length walk is written into that sub-packet's
+            # 'fields', not this layer's - see
+            # locate_sub_packet_length_walk().
+            walk_holder = self.locate_sub_packet_length_walk(field_item['name'])
+            if walk_holder is not None:
+                (packet_holder, key) = walk_holder
+
             # Read out of __dict__, which is also where every _fix() tests
             # for it: VolatileValue.__getattr__() answers a missing
             # attribute with getattr(self._fix(), attr), so asking the
@@ -2301,6 +2379,11 @@ class Packet(
                         sub_field_name = field_split[2]
                         list_idx = None
 
+                # A length walk parked on a sub-packet is driven through that
+                # sub-packet's own 'fields' - see
+                # locate_sub_packet_length_walk().
+                walk_holder = self.locate_sub_packet_length_walk(field['name'])
+
                 # If we reached max for this field, try the next one
                 if field_fuzzed.state_pos > field_fuzzed.max:
                     # Reset the position back to default
@@ -2328,7 +2411,11 @@ class Packet(
                     # and end this field's new cycle instantly.
                     self._restart_walk(field_fuzzed, after_reset=True)
 
-                    if (field_name is not None and sub_field_name is None
+                    if walk_holder is not None:
+                        # Absent is the honest length again.
+                        (sub_packet, sub_field) = walk_holder
+                        sub_packet.fields.pop(sub_field, None)
+                    elif (field_name is not None and sub_field_name is None
                             and field_name in packet_holder.fields):
                         if isinstance(packet_holder.fields[field_name], list):
                             # Make sure that the first item is not 'obj'
@@ -2485,7 +2572,12 @@ class Packet(
                 else:
                     # Put the new value (fuzzed) in the 'fields' so that ".commmand()" will display it
                     if field_name is not None:
-                        if sub_field_name is not None:
+                        if walk_holder is not None:
+                            # A sub-packet's length walk - see
+                            # locate_sub_packet_length_walk().
+                            (sub_packet, sub_field) = walk_holder
+                            sub_packet.fields[sub_field] = field_fuzzed._fix()
+                        elif sub_field_name is not None:
                             # A sub-Packet's own field - see the comment on
                             # sub_field_name above: the sub-Packet holds
                             # the volatile, so there is nothing to write
@@ -4738,27 +4830,19 @@ def _none_default_is_inert(field, pkt):
 
 def fuzz(p,  # type: _P
          _inplace=0,  # type: int
-         _lengths=True,  # type: bool
          ):
     # type: (...) -> _P
     """
     Transform a layer into a fuzzy layer by replacing some default values
     by random objects.
 
+    A sub-packet held in a field - a PacketListField, a PacketField or a
+    PacketLenField - gets its length walks too: Packet.forward() drives one
+    by writing into that sub-packet's own 'fields' (see
+    Packet.locate_sub_packet_length_walk()), and _disarm_length_walks()
+    follows the packets held in fields as well as the payload chain.
+
     :param p: the Packet instance to fuzz
-    :param _lengths: internal. False for a sub-packet living inside another
-        field - a PacketListField, a PacketField or a PacketLenField.
-        Packet.forward() drives such a field only through the volatile
-        rendering at build time - it explicitly does not write into 'fields'
-        for a list of Packets, and return_relevant_fields() registers a
-        sub-packet's own fields from its default_fields, where a length walk
-        deliberately does not sit - and a length walk is driven the other way
-        round (see Packet._arm_length_walk()), so there would be nothing to
-        drive it and its armed value would never come back off:
-        _disarm_length_walks() reaches the payload chain, not a packet held
-        in a field. Those length fields keep today's behaviour: computed, and
-        not fuzzed. The length the enclosing layer declares for the
-        sub-packet is a field of that layer and walks as usual.
     :return: the fuzzed packet.
     """
     if not _inplace:
@@ -4802,7 +4886,7 @@ def fuzz(p,  # type: _P
                 current_list = getattr(q, f.name) if field_is_active else None
                 if isinstance(current_list, list):
                     for r in current_list:
-                        fuzz(r, _inplace=1, _lengths=False)
+                        fuzz(r, _inplace=1)
             elif isinstance(real_f, FieldListField):
                 # Fuzz each item with the inner field's own randval, keeping
                 # the list shape intact - see _fuzz_list_items().
@@ -4826,8 +4910,7 @@ def fuzz(p,  # type: _P
                 # would change the bytes a second one in the same layer reads
                 # its honest value from.
                 walk = None
-                if _lengths and field_is_active and \
-                        hasattr(real_f, 'declares_length'):
+                if field_is_active and hasattr(real_f, 'declares_length'):
                     walk = real_f.length_randval(q)
 
                 if walk is not None:
