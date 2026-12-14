@@ -599,8 +599,8 @@ assert base.fields["len"] in base.length_walks["len"].values
 
 # A None default is what tells the class to compute a length, so a sub-packet
 # held in a list used to be driven by nothing at all in that position, while
-# a concrete default there was fuzzed. It is parked on the sub-packet now,
-# exactly as on a layer.
+# a concrete default there was fuzzed. It is parked on the sub-packet now, as
+# on a layer, but without the arming draw: a plain build leaves it computed.
 
 query = DNS(qd=DNSQR(qname="example.com"),
             an=DNSRR(rrname="example.com", type="TXT", rdata=b"hello"))
@@ -608,9 +608,32 @@ fuzzed = fuzz(query)
 answer = fuzzed.an[0]
 
 assert list(answer.length_walks) == ["rdlen"]
-assert answer.fields["rdlen"] in answer.length_walks["rdlen"].values
+assert "rdlen" not in answer.fields
 assert answer.default_fields["rdlen"] is None
 assert "DNS:an:0:rdlen" in fuzzed.return_relevant_fields(fuzzed)
+
+# The layer's own lengths still carry their draw.
+assert fuzzed.fields["ancount"] in fuzzed.length_walks["ancount"].values
+
+
+= A plain build of a fuzzed list stays within what the enclosing layer can express
+~ fuzzing packet gtp
+
+# IE_GSNAddress pads its address to its own length, and the default
+# GTPCreatePDPContextRequest holds two of them. With a draw armed on each,
+# their sum overflowed GTPHeader's 16-bit length 107 times in 200 builds.
+
+from scapy.contrib.gtp import GTPHeader, GTPCreatePDPContextRequest
+
+for _ in range(50):
+    packet = GTPHeader() / fuzz(GTPCreatePDPContextRequest())
+    raw = bytes(packet)
+    assert GTPHeader(raw).length == len(raw) - 8
+
+# The walk still reaches them.
+names = packet.return_relevant_fields(packet)
+assert "GTP Create PDP Context Request:IE_list:2:length" in names
+assert "GTP Create PDP Context Request:IE_list:3:length" in names
 
 
 = Every rung reaches the wire through the sub-packet, which goes back to honest

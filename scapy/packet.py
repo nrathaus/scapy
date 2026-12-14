@@ -982,8 +982,8 @@ class Packet(
         # type: () -> bytes
         return self.payload.build_padding()
 
-    def _arm_length_walk(self, name, walk):
-        # type: (str, VolatileValue[Any]) -> None
+    def _arm_length_walk(self, name, walk, draw=True):
+        # type: (str, VolatileValue[Any], bool) -> None
         """
         Park a length walk on this layer, and make a plain build carry a lie.
 
@@ -1009,11 +1009,19 @@ class Packet(
         behind it is the classic scapy idiom, which parking alone would
         leave honest. prepare_combinations() takes the draw back off, since
         a walk over some other field wants an otherwise honest packet.
+
+        A sub-packet held in a field is parked without the draw ('draw'
+        False). A list can hold several sub-packets whose content follows
+        their own length - IE_GSNAddress pads its address to it - so one draw
+        each adds up past what the enclosing layer can express:
+        GTPHeader()/fuzz(GTPCreatePDPContextRequest()) failed to build 107
+        times in 200 with them. forward() still drives every rung.
         """
         if not hasattr(self, 'length_walks'):
             self.length_walks = {}
         self.length_walks[name] = walk
-        self.fields[name] = walk._fix()
+        if draw:
+            self.fields[name] = walk._fix()
 
     def _disarm_length_walks(self):
         # type: () -> None
@@ -1025,10 +1033,9 @@ class Packet(
         left armed would put a wrong length under every case of every other
         field - which is the measurement this change must not move.
 
-        Sub-packets held in a field are armed by fuzz() as well, so they are
-        followed too, at any depth: a walk nested deeper than
-        return_relevant_fields() registers is driven by nothing, but its
-        draw must still come off.
+        Sub-packets held in a field are followed too, at any depth: fuzz()
+        parks their walks without a draw, but a caller can place an already
+        fuzzed packet in a field, and its draw must still come off.
         """
         pkt = self  # type: Packet
         while True:
@@ -4830,6 +4837,7 @@ def _none_default_is_inert(field, pkt):
 
 def fuzz(p,  # type: _P
          _inplace=0,  # type: int
+         _draw_lengths=True,  # type: bool
          ):
     # type: (...) -> _P
     """
@@ -4843,6 +4851,9 @@ def fuzz(p,  # type: _P
     follows the packets held in fields as well as the payload chain.
 
     :param p: the Packet instance to fuzz
+    :param _draw_lengths: internal. False for a sub-packet held in a field:
+        its length walks are parked without an arming draw, so a plain build
+        leaves them computed - see Packet._arm_length_walk().
     :return: the fuzzed packet.
     """
     if not _inplace:
@@ -4886,7 +4897,7 @@ def fuzz(p,  # type: _P
                 current_list = getattr(q, f.name) if field_is_active else None
                 if isinstance(current_list, list):
                     for r in current_list:
-                        fuzz(r, _inplace=1)
+                        fuzz(r, _inplace=1, _draw_lengths=False)
             elif isinstance(real_f, FieldListField):
                 # Fuzz each item with the inner field's own randval, keeping
                 # the list shape intact - see _fuzz_list_items().
@@ -4997,6 +5008,6 @@ def fuzz(p,  # type: _P
                     new_default_fields[name] = rnd
         q.default_fields.update(new_default_fields)
         for name, walk in length_walks.items():
-            q._arm_length_walk(name, walk)
+            q._arm_length_walk(name, walk, draw=_draw_lengths)
         q = q.payload
     return p

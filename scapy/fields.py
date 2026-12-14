@@ -2123,7 +2123,7 @@ class _PacketFieldSingle(_PacketField[K]):
             # randval() build the class the field names.
             del pkt.fields[self.name]
             return None
-        return fuzz(current, _inplace=1)
+        return fuzz(current, _inplace=1, _draw_lengths=False)
 
     def randval(self):  # type: ignore
         # type: () -> Optional[Packet]
@@ -2141,9 +2141,9 @@ class _PacketFieldSingle(_PacketField[K]):
             # the field at its default otherwise: fuzz() skips a field whose
             # randval() answers None.
             if isinstance(self.default, Packet):
-                return fuzz(self.default)
+                return fuzz(self.default, _draw_lengths=False)
             return None
-        return fuzz(self.cls())
+        return fuzz(self.cls(), _draw_lengths=False)
 
     def any2i(self, pkt, x):
         # type: (Optional[Packet], Any) -> K
