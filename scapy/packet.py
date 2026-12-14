@@ -4859,6 +4859,13 @@ def fuzz(p,  # type: _P
     if not _inplace:
         p = p.copy()
     q = cast(Packet, p)
+
+    # Length walks of every layer, armed only once the whole chain has been
+    # through: a draw armed on one layer is read by the next one's
+    # ConditionalFields - BGPRouteRefresh.orf_data is active only while
+    # BGPHeader.len > 23, and 4 of that walk's 128 values are not, so the
+    # whole sub-packet dropped out of about 1 fuzz() call in 32.
+    chain_walks = []  # type: List[Tuple[Packet, Dict[str, VolatileValue[Any]]]]
     while not isinstance(q, NoPayload):
         new_default_fields = {}
         multiple_type_fields = []  # type: List[str]
@@ -5007,7 +5014,11 @@ def fuzz(p,  # type: _P
                 if rnd is not None:
                     new_default_fields[name] = rnd
         q.default_fields.update(new_default_fields)
-        for name, walk in length_walks.items():
-            q._arm_length_walk(name, walk, draw=_draw_lengths)
+        chain_walks.append((q, length_walks))
         q = q.payload
+
+    # Armed with the chain still honest everywhere - see chain_walks above.
+    for layer, length_walks in chain_walks:
+        for name, walk in length_walks.items():
+            layer._arm_length_walk(name, walk, draw=_draw_lengths)
     return p

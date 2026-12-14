@@ -431,6 +431,29 @@ assert holder is packet
 assert volatile is packet.length_walks["len"]
 
 
+= A layer's draw is armed after the payload has been fuzzed against the honest value
+~ fuzzing packet bgp
+
+# BGPRouteRefresh.orf_data is a ConditionalField active only while
+# BGPHeader.len > 23. Armed layer by layer, the header's draw was in place
+# when fuzz() reached that condition, and 4 of the walk's 128 values (13, 19,
+# 1, 2) dropped all three of orf_data's fields from about 1 call in 32.
+# 600 calls miss all four of those draws about once in 10**8 runs.
+
+from scapy.contrib.bgp import BGPHeader, BGPRouteRefresh, BGPORF
+
+draws = set()
+for _ in range(600):
+    packet = fuzz(BGPHeader(type="ROUTE-REFRESH") /
+                  BGPRouteRefresh(orf_data=BGPORF()))
+    draws.add(packet.fields["len"])
+    names = packet.return_relevant_fields(packet)
+    assert sum(":orf_data:" in name for name in names) == 3, (packet.fields["len"], names)
+
+# The draws that used to disable it were among those made.
+assert draws & {1, 2, 13, 19}, sorted(draws)
+
+
 ############
 ############
 + The walk, and the control it walks away from
@@ -634,6 +657,26 @@ for _ in range(50):
 names = packet.return_relevant_fields(packet)
 assert "GTP Create PDP Context Request:IE_list:2:length" in names
 assert "GTP Create PDP Context Request:IE_list:3:length" in names
+
+
+= A sub-packet length does not cost the layer its own length walk
+~ fuzzing packet ltp
+
+# LTP measures DATA_PayloadLength after its HeaderExtensions list. A draw
+# armed in an extension's ExLength changed the body that length measured
+# itself against, length_randval() declined, and the layer length left the
+# walk in 49 fuzz() calls of 50.
+
+from scapy.contrib.ltp import LTP, LTPex
+
+for _ in range(20):
+    packet = fuzz(LTP(HeaderExtensions=[LTPex(ExData=b"ext")],
+                      LTP_Payload=[Raw(load=b"payload")],
+                      TrailerExtensions=[LTPex(ExData=b"ext")]))
+    names = packet.return_relevant_fields(packet)
+    assert "LTP:DATA_PayloadLength" in names, names
+    assert "LTP:HeaderExtensions:0:ExLength" in names, names
+    assert "LTP:TrailerExtensions:0:ExLength" in names, names
 
 
 = Every rung reaches the wire through the sub-packet, which goes back to honest
