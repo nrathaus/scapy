@@ -4084,6 +4084,55 @@ for cls in [SimpleSocket, StreamSocket]:
     sock.close()
     b.close()
 
+= sndrcv() over a socket that refuses to send some packets
+
+import errno
+import socket
+import threading
+
+class RefusingSocket(StreamSocket):
+    def __init__(self, refuse):
+        self.peer_sock, peer = socket.socketpair()
+        self.peer = peer
+        super().__init__(self.peer_sock, Raw)
+        self.refuse = refuse
+        self.sent = []
+    def send(self, x):
+        if bytes(x) in self.refuse:
+            raise OSError(errno.EMSGSIZE, "Message too long")
+        self.sent.append(bytes(x))
+        return super().send(x)
+    def close(self):
+        super().close()
+        self.peer.close()
+
+def sndrcv_with_deadline(sock, pkts, **kwargs):
+    box = {}
+    kwargs.setdefault("timeout", 0.2)
+    def run():
+        try:
+            box["result"] = sndrcv(sock, pkts, verbose=0, **kwargs)
+        except OSError as ex:
+            box["exception"] = ex
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(10)
+    assert not worker.is_alive()
+    sock.close()
+    return box
+
+# A refused packet is not unanswered, and the packets after it are still sent
+sock = RefusingSocket({b"b"})
+box = sndrcv_with_deadline(sock, [Raw(b"a"), Raw(b"b"), Raw(b"c")])
+assert sock.sent == [b"a", b"c"]
+assert [bytes(p) for p in box["result"][1]] == [b"a", b"c"]
+
+# chainEX forwards the error to the caller, threaded or not, multi or not
+for kwargs in [{}, {"threaded": False}, {"multi": True}, {"timeout": None}]:
+    box = sndrcv_with_deadline(RefusingSocket({b"b"}), [Raw(b"a"), Raw(b"b")],
+                               chainEX=True, **kwargs)
+    assert box["exception"].errno == errno.EMSGSIZE
+
 = Test with DNS over TCP
 ~ netaccess
 

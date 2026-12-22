@@ -85,7 +85,8 @@ _DOC_SNDRCV_PARAMS = """
     :param chainCC: if True, KeyboardInterrupts will be forwarded
     :param retry: if positive, how many times to resend unanswered packets
         if negative, how many times to retry when no more packets
-        are answered
+        are answered. A packet the socket failed to send is neither
+        unanswered nor resent.
     :param multi: whether to accept multiple answers for the same stimulus
     :param first: stop after receiving the first response of any sent packet
     :param rcv_pks: if set, will be used instead of pks to receive packets.
@@ -96,7 +97,9 @@ _DOC_SNDRCV_PARAMS = """
     :param threaded: if True, packets are sent in a thread and received in another.
         Defaults to True.
     :param session: a flow decoder used to handle stream of packets
-    :param chainEX: if True, exceptions during send will be forwarded
+    :param chainEX: if True, the first exception during send is forwarded
+        and ends the sending. If False, it is logged and the next packets
+        are still sent.
     :param stop_filter: Python function applied to each packet to determine if
         we have to stop the capture after this packet.
     """
@@ -157,6 +160,7 @@ class SndRcvHandler(object):
         self.first = first
         self.session = session
         self.chainEX = chainEX
+        self.exception = None  # type: Optional[Exception]
         self.stop_filter = stop_filter
         self._send_done = False
         self.notans = 0
@@ -215,6 +219,10 @@ class SndRcvHandler(object):
                     if self.chainCC:
                         raise
 
+            # Forward the send error kept by _sndrcv_snd() (chainEX)
+            if self.exception is not None:
+                raise self.exception
+
             if multi:
                 remain = [
                     p for p in itertools.chain(*self.hsent.values())
@@ -271,6 +279,7 @@ class SndRcvHandler(object):
         # type: () -> None
         """Function used in the sending thread of sndrcv()"""
         i = 0
+        refused = 0
         p = None
         try:
             if self.verbose:
@@ -279,23 +288,43 @@ class SndRcvHandler(object):
                 # Populate the dictionary of _sndrcv_rcv
                 # _sndrcv_rcv won't miss the answer of a packet that
                 # has not been sent
-                self.hsent.setdefault(p.hashret(), []).append(p)
-                # Send packet
-                self.pks.send(p, **self.send_kwargs)
+                hlst = self.hsent.setdefault(p.hashret(), [])
+                hlst.append(p)
+
+                # Send packet. One the socket refused never left, so it is
+                # unregistered rather than reported as unanswered. The key is
+                # kept, as _process_packet() reads it from another thread.
+                try:
+                    self.pks.send(p, **self.send_kwargs)
+                except Exception:
+                    if hlst and hlst[-1] is p:
+                        hlst.pop()
+                    if self.chainEX:
+                        raise
+                    if not refused:
+                        log_runtime.exception("--- Error sending packets")
+                    else:
+                        log_runtime.debug("--- Error sending packets",
+                                          exc_info=True)
+                    refused += 1
+                else:
+                    i += 1
                 time.sleep(self.inter)
                 if self.breakout.is_set():
                     break
-                i += 1
             if self.verbose:
                 os.write(1, b"\nFinished sending %i packets\n" % i)
         except SystemExit:
             pass
-        except Exception:
+        except Exception as ex:
             if self.chainEX:
-                raise
+                # Raised to the caller by __init__, once the sniffer stopped
+                self.exception = ex
             else:
                 log_runtime.exception("--- Error sending packets")
         finally:
+            if refused > 1:
+                log_runtime.error("--- %i packets could not be sent", refused)
             try:
                 cast(Packet, self.tobesent).sent_time = \
                     cast(Packet, p).sent_time
@@ -306,6 +335,13 @@ class SndRcvHandler(object):
             elif not self._send_done:
                 self.notans = i
             self._send_done = True
+
+        # A send error chained to the caller ends the exchange now
+        if self.exception is not None:
+            if self.sniffer and self.sniffer.running:
+                self.sniffer.stop(join=False)
+            return
+
         self._stop_sniffer_if_done()
         # In threaded mode, timeout
         if self.threaded and self.timeout is not None and not self.breakout.is_set():
