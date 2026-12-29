@@ -1665,7 +1665,8 @@ class Packet(
 
         None where neither is a property of the field alone, which is one
         case: a MultipleTypeField, whose concrete field is resolved by
-        reading the rest of the packet. See FuzzStates.total().
+        reading the rest of the packet - declared either on the layer or on
+        a packet held in one of its fields. See FuzzStates.total().
 
         The two differ, and a closed form over the field's declaration
         reaches neither:
@@ -1683,12 +1684,35 @@ class Packet(
         """
         (holder, field_obj) = self.locate_field(self, field_item['name'])
 
-        name_in_layer = field_item['name'].split(':')[1]
-        for outer in holder.fields_desc:
-            resolved = _unwrap_field(outer)
-            if (isinstance(resolved, MultipleTypeField) and
-                    resolved.name == name_in_layer):
-                return None
+        # Each packet the name reaches through, paired with the field it
+        # names there. locate_field() answers with the layer the name
+        # starts at, by construction, so a field declared on a held packet
+        # has to be looked up here. The name forms are its own: see its
+        # field_type.
+        parts = field_item['name'].split(':')
+        declarations = [(holder, parts[1])]
+        if len(parts) == 4:
+            # list: an index into a PacketListField, then a field of the
+            # packet at that index.
+            declarations.append(
+                (holder.default_fields[parts[1]][int(parts[2])], parts[3]))
+        elif len(parts) == 3 and not parts[2].isdigit():
+            # sub_packet: a field of the packet held as this field's value.
+            # A list_scalar name ends in an index instead, naming an element
+            # of a list of volatiles and no field declared inside it.
+            declarations.append((holder.default_fields[parts[1]], parts[2]))
+
+        # A MultipleTypeField at any hop is enough: its concrete field is
+        # resolved by reading the packet, which for a container decides
+        # which packet - and so which declarations - sit below it.
+        # _unwrap_field() stops at one rather than following .fld to the
+        # variant the packet reads as at this moment.
+        for (declaring, name_in_layer) in declarations:
+            for outer in declaring.fields_desc:
+                resolved = _unwrap_field(outer)
+                if (isinstance(resolved, MultipleTypeField) and
+                        resolved.name == name_in_layer):
+                    return None
 
         max_samples = field_item.get('max_samples', 128)
 

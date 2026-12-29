@@ -134,6 +134,123 @@ while more:
 assert counted == steps, (counted, steps)
 
 
+= A MultipleTypeField declared on a packet held in a field is not counted
+~ fuzzing packet
+
+# The field whose range is read off the packet need not be declared on the
+# layer the state field name starts at: GTP's IE_GSNAddress.address is a
+# MultipleTypeField - 4 octets for IPv4, 16 for IPv6, selected by reading
+# the IE's own length - and it is reached as "...:IE_list:0:address".
+# locate_field() answers with the outer layer by construction, so a guard
+# that reads the declaration off it is looking at the wrong class.
+
+class HeldMTF(Packet):
+    name = "HeldMTF"
+    fields_desc = [
+        ByteField("kind", 0),
+        MultipleTypeField(
+            [
+                (StrFixedLenField("body", b"", length=4),
+                 lambda pkt: pkt.kind == 0),
+                (StrFixedLenField("body", b"", length=16),
+                 lambda pkt: pkt.kind == 1),
+            ],
+            StrFixedLenField("body", b"", length=4),
+        ),
+    ]
+    def extract_padding(self, s):
+        return b"", s
+
+class HeldPlain(Packet):
+    name = "HeldPlain"
+    fields_desc = [
+        ByteField("kind", 0),
+        StrFixedLenField("body", b"ABCD", 4),
+    ]
+    def extract_padding(self, s):
+        return b"", s
+
+class ListOfHeld(Packet):
+    name = "ListOfHeld"
+    fields_desc = [
+        PacketListField("items", [], HeldMTF, count_from=lambda pkt: 1),
+    ]
+
+class ListOfPlain(Packet):
+    name = "ListOfPlain"
+    fields_desc = [
+        PacketListField("items", [], HeldPlain, count_from=lambda pkt: 1),
+    ]
+
+class SubPacketHolder(Packet):
+    name = "SubPacketHolder"
+    fields_desc = [
+        PacketField("item", HeldMTF(), HeldMTF),
+    ]
+
+# "ListOfHeld:items:0:body" - an index into a PacketListField, then a field
+# of the packet at that index.
+packet = fuzz(ListOfHeld(items=[HeldMTF()]))
+assert packet.prepare_combinations(1).total(packet) is None
+
+# "SubPacketHolder:item:body" - a field of the packet held as this field's
+# value, which has no index between the two names.
+packet = fuzz(SubPacketHolder(item=HeldMTF()))
+assert packet.prepare_combinations(1).total(packet) is None
+
+# And it is the MultipleTypeField that does it, not the holding: the same
+# shape without one counts, and counts exactly.
+packet = fuzz(ListOfPlain(items=[HeldPlain()]))
+states = packet.prepare_combinations(1)
+counted = states.total(packet)
+assert counted is not None
+
+steps = 0
+more = True
+while more:
+    states, more = packet.forward(states)
+    if more:
+        steps += 1
+
+assert counted == steps, (counted, steps)
+
+
+= A MultipleTypeField that selects the held packet is not counted either
+~ fuzzing packet
+
+# DCE/RPC's CommonAuthVerifier.auth_value is the shape: the container is
+# the MultipleTypeField, so which packet - and so which declarations - sit
+# below it is resolved by reading the packet. Both hops of the name have to
+# be looked up, not just the one that declares the named field.
+
+class PlainLeaf(Packet):
+    name = "PlainLeaf"
+    fields_desc = [
+        ByteField("kind", 0),
+        StrFixedLenField("body", b"ABCD", 4),
+    ]
+    def extract_padding(self, s):
+        return b"", s
+
+class SelectedHolder(Packet):
+    name = "SelectedHolder"
+    fields_desc = [
+        ByteField("kind", 0),
+        MultipleTypeField(
+            [
+                (PacketField("held", PlainLeaf(), PlainLeaf),
+                 lambda pkt: pkt.kind == 1),
+            ],
+            PacketField("held", PlainLeaf(), PlainLeaf),
+        ),
+    ]
+
+# Nothing declared on PlainLeaf is a MultipleTypeField - "held" on the
+# layer above it is.
+packet = fuzz(SelectedHolder())
+assert packet.prepare_combinations(1).total(packet) is None
+
+
 = A walk that has already started is not counted
 ~ fuzzing inet
 
